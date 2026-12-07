@@ -2,6 +2,9 @@
 
 * Issue: [#6019](https://github.com/ovn-org/ovn-kubernetes/issues/6019)
 
+**Draft extension:** [Multiple Uplinks on one DPU bridge](#multiple-uplinks-on-one-dpu-bridge) adds
+per-Uplink port discovery and optional DPU VRF attachment to the existing dedicated-bridge design.
+
 ## Networking Glossary
 
 | Term           | Definition                                                                                 |
@@ -44,9 +47,10 @@ and publishes typed per-node gateway state for CUDN reconciliation.
 * Attach the deployment-specific gateway interface to the matching CUDN VRF only when matching `RouteAdvertisements`
   resolves the CUDN to a per-CUDN VRF. In a non-DPU deployment without hardware offload, this is the OVS bridge internal
   interface. With SmartNIC/offload, this is the accelerated VF/PF representor used as the host gateway interface. In a DPU
-  deployment, the DPU-Host attaches the host PF to the host-side CUDN VRF, while the DPU side attaches the resolved bridge
-  `LOCAL` interface to the DPU-local route-import VRF. When the CUDN uses the default routing domain, these interfaces
-  remain in the default VRF.
+  deployment, the DPU-Host attaches the selected host gateway interface to the host-side CUDN VRF. The DPU
+  attachment is selected independently by the node config. Dedicated bridges default to bridge `LOCAL`.
+* Allow distinct Uplinks on the same non-default DPU bridge to use distinct external ports, including untagged
+  attachments. The platform provisions the ports and their wiring to the external network.
 * Preserve existing behavior for the default gateway bridge and current MEG deployments when the new API is not used.
 * Support DPU deployments by splitting `UplinkState` discovery between the DPU and DPU-Host while keeping OVS programming
   on the DPU side.
@@ -142,8 +146,8 @@ At a high level:
 6. OVN-Kubernetes derives the CUDN's effective routing domain from matching `RouteAdvertisements`. When the CUDN resolves
    to a per-CUDN VRF, OVN-Kubernetes attaches the selected host interface to that VRF. When the CUDN resolves to the
    default VRF, or no matching `RouteAdvertisements` selects it, the selected host interface remains in the default VRF.
-7. Existing RouteAdvertisements behavior remains; `targetVRF: auto` can now work with shared gateway mode through the
-   selected uplink and `UplinkState`.
+7. For DPU-managed routing, `targetVRF: auto` selects the CUDN VRF for route advertisements and import.
+   An Uplink can opt out of DPU routing with `dpuVRFAttachment: None` while retaining its host gateway VF.
 
 ### Workflow Description
 
@@ -223,7 +227,12 @@ DPU-side representor and OVS bridge. DPU-side representor names are not part of 
 `nodeConfigs` is a per-node selection table, not a request to use multiple links from one `Uplink`. For any given node,
 one `Uplink` resolves to at most one host-side gateway interface and one backing OVS bridge.
 
-This OKEP does not define OVSBridge-specific spec fields. `type: OVSBridge` means OVN-Kubernetes resolves
+The draft adds optional `spec.nodeConfigs[].dpuVRFAttachment` to the `OVSBridge` node config.
+Its enum values are `BridgeLocal` (the default), `InternalPort`, and `None`. It controls the DPU side
+of split DPU deployments; the DPU-Host still manages the selected host interface. Full-mode behavior
+is unchanged. See [DPU VRF attachment](#dpu-vrf-attachment) for reconciliation and ownership.
+
+`type: OVSBridge` means OVN-Kubernetes resolves
 `hostInterfaceName` to a pre-existing OVS bridge and reports the resolved bridge name in `UplinkState.status.ovsBridge`.
 
 The `Uplink` object intentionally does not describe the OVS bridge name, bridge ports, physical NICs, IP addresses, MTU,
@@ -323,35 +332,67 @@ The spec contains only the immutable identity of the state object:
 Example field selector queries:
 
 ```bash
-kubectl get uplinkstates --field-selector spec.uplinkName=blue-underlay
-kubectl get uplinkstates --field-selector spec.uplinkName=blue-underlay,spec.nodeName=ovn-worker-a
+kubectl get uplinkstates --field-selector spec.uplinkName=blue
+kubectl get uplinkstates --field-selector spec.uplinkName=blue,spec.nodeName=ovn-worker-a
 ```
+
+The `blue` Uplink in the [shared DPU bridge example](#multiple-uplinks-on-one-dpu-bridge) selects
+`dpuVRFAttachment: None`. The DPU publishes blue's external port on `br-tenant` and omits `peeringInterfaceName`.
 
 ```yaml
 apiVersion: k8s.ovn.org/v1alpha1
 kind: UplinkState
 metadata:
-  name: blue-underlay.ovn-worker-a
+  name: blue.ovn-worker-a
 spec:
-  uplinkName: blue-underlay
+  uplinkName: blue
   nodeName: ovn-worker-a
 status:
   type: OVSBridge
-  hostInterfaceName: pf0hpf
+  hostInterfaceName: ens5f0v7
   ovsBridge:
-    name: br-blue
+    name: br-tenant
+    externalPortName: patch-blue-out
   macAddress: 02:42:c0:00:02:06
   ipAddresses:
   - 192.0.2.6/24
   defaultGateways:
   - 192.0.2.1
   conditions:
+  - type: HostDataReady
+    status: "True"
+    reason: HostDataDiscovered
   - type: Resolved
     status: "True"
     reason: Resolved
+  - type: HostGatewayReady
+    status: "True"
+    reason: GatewayConfigured
   - type: GatewayReady
     status: "True"
     reason: GatewayConfigured
+```
+
+If blue's matching Uplink node config selects `dpuVRFAttachment: InternalPort`, the platform also
+creates `peer-blue` on the DPU. It sets the interface type on the OVS `Interface` row and the Uplink
+name and role on the OVS `Port` row in the same transaction:
+
+```bash
+ovs-vsctl --may-exist add-port br-tenant peer-blue \
+  -- set Interface peer-blue type=internal \
+  -- set Port peer-blue external_ids:ovn-k8s-uplink=blue external_ids:ovn-k8s-uplink-role=peering
+```
+
+Once the DPU resolves both ports, it publishes the following excerpt of `blue.ovn-worker-a`.
+`peeringInterfaceName` names the Linux interface for DPU routing. `externalPortName` still names
+blue's external forwarding port.
+
+```yaml
+status:
+  ovsBridge:
+    name: br-tenant
+    externalPortName: patch-blue-out
+    peeringInterfaceName: peer-blue
 ```
 
 #### UplinkState status
@@ -363,8 +404,7 @@ field-selector based watches and queries.
 
 The top-level status fields describe generic resolved L3 gateway data that OVN-Kubernetes needs regardless of the uplink
 type: selected host interface, MAC address, IP addresses, default gateways, resolution, and aggregate node-local gateway
-programming state. Type-specific resolved data belongs under the corresponding union field. For this OKEP, only
-`ovsBridge.name` is OVS bridge-specific. Future uplink types should add their own type-specific status blocks rather than
+programming state. Type-specific resolved data belongs under the corresponding union field. The resolved bridge and port names are OVS bridge-specific. Future uplink types should add their own type-specific status blocks rather than
 moving the common gateway fields under `ovsBridge`.
 
 * `type`: resolved uplink type. This OKEP supports only `OVSBridge`.
@@ -376,6 +416,17 @@ moving the common gateway fields under `ovsBridge`.
 * `ovsBridge.name`: resolved OVS bridge used for CUDN bridge mappings and OpenFlow on this node. In Full mode this is
   resolved locally from `hostInterfaceName`. In DPU mode this is resolved and published by the DPU-side reconciler after
   matching the host interface MAC to the DPU-side representor and bridge.
+* `ovsBridge.externalPortName` identifies the external OVS port selected for this Uplink on this node. On a shared
+  bridge, the DPU must publish it before setting `Resolved=True`. Dedicated bridges may omit it.
+* `ovsBridge.peeringInterfaceName` identifies the DPU-local Linux interface used for routing. Linux ifindexes
+  and OpenFlow port numbers are resolved locally and can change. The effective `dpuVRFAttachment` mode
+  determines when the DPU publishes the name.
+
+    * `InternalPort` requires the DPU to publish the resolved internal port's Linux interface name before
+      setting `Resolved=True`. If the name is missing, consumers must treat the peering interface as unresolved.
+    * `BridgeLocal` uses the bridge name. If the field is omitted, including by an older agent, consumers
+      use `ovsBridge.name` to identify the bridge's `LOCAL` interface.
+    * `None` requires the DPU to omit the field. Consumers skip DPU peering interface lookup.
 * `macAddress`: MAC address used for the OVN gateway interface on this bridge. In DPU deployments, the DPU-Host side
   publishes the selected host interface MAC here so the DPU can find the corresponding representor without publishing PF
   IDs or host PCI addresses.
@@ -609,22 +660,20 @@ not produce `UplinkNotFoundForNode` or `UplinkNotResolvedForNode`.
 
 Multiple CUDNs can reference the same `Uplink`. Sharing is evaluated against the CUDNs that are active on each node, so
 Dynamic UDN-backed CUDNs with disjoint active node sets can use the same `Uplink` even when each CUDN uses its own VRF.
-Whether multiple CUDNs can use the same resolved OVS bridge concurrently on one node depends on the routing domain:
+On a given node, sharing **one Uplink** means sharing its host gateway interface and external path:
 
-* `RouteAdvertisements targetVRF: auto`: OVN-Kubernetes resolves a distinct CUDN VRF name for each selected CUDN. Sharing
-  the same effective OVS bridge between multiple CUDNs active on the same node is not supported for this per-CUDN
-  VRF-Lite isolation mode. Dynamic CUDNs active on different nodes are supported because each node attaches its local
-  gateway interface to only one CUDN VRF.
-* `RouteAdvertisements targetVRF: default`: selected CUDNs intentionally share the default routing domain. In this mode,
-  multiple CUDNs may share the same effective OVS bridge. This is not VRF isolation, and overlapping CUDN subnets remain
-  user misconfiguration.
-* No RouteAdvertisements/BGP: selected CUDNs use normal shared gateway egress behavior on the resolved bridge. Egress
-  routing follows the default gateways discovered for that node's selected `Uplink` and published in
-  `UplinkState.status.defaultGateways`; pod traffic is SNAT'ed to the selected host interface or gateway IP when
-  applicable. For bridge-sharing conflict detection, this is treated like shared/default routing-domain use, so multiple
-  CUDNs may share the same effective OVS bridge. This is not VRF-Lite route isolation.
-* Explicit non-default `targetVRF`: assigning multiple CUDNs to the same custom non-default VRF is not supported by this
-  OKEP.
+* CUDNs using the default routing domain (including no matching RA) can share the Uplink. If the bridge is
+  dedicated to that one Uplink, leave it unmarked. Adding more CUDNs to the same Uplink keeps the same
+  external-port discovery. Overlapping subnets in the same routing domain remain a configuration error.
+* A CUDN using `targetVRF: auto` needs its gateway interface in its own VRF. Two active CUDNs cannot use one
+  Uplink when they require incompatible VRF memberships. This includes mixing default and per-CUDN VRFs.
+  Disabling DPU attachment leaves the DPU-Host interface constraint in force.
+* Explicitly placing several CUDNs in the same custom non-default VRF remains outside this OKEP.
+
+**Distinct Uplinks on one DPU bridge** require the platform to mark the bridge for
+[per-Uplink port discovery](#external-and-peering-port-discovery). This applies even when the Uplinks use
+the same routing domain. Separate external and host ports with compatible DPU attachments also allow
+the Uplinks to serve different VRFs.
 
 Unsupported same-node sharing is treated as a symmetric invalid configuration. The node's `UplinkState` reports
 `GatewayReady=False` with reason `UplinkConfigurationConflict`, and all active CUDNs in the unsupported conflict set
@@ -636,6 +685,131 @@ previously programmed dataplane for the existing CUDN solely because another CUD
 may continue until normal reconciliation or deletion removes the previously programmed artifacts, but the conflict is
 reported as unsupported and users should not rely on that dataplane behavior. Admin-owned OVS bridge and host network
 configuration is left unchanged.
+
+### Multiple Uplinks on one DPU bridge
+
+Blue and red are primary CUDNs active on the same DPU-host. Each CUDN references the Uplink of the same name.
+Both host gateway VFs have representors on `br-tenant`. The external network provides one bidirectional attachment
+per tenant. Frames can remain untagged in both directions when the external network preserves that separation.
+
+```yaml
+apiVersion: k8s.ovn.org/v1alpha1
+kind: Uplink
+metadata:
+  name: blue
+spec:
+  nodeConfigs:
+  - type: OVSBridge
+    nodeSelector: {matchLabels: {node-pool: control-plane-vmaas}}
+    hostInterfaceName: ens5f0v7
+    dpuVRFAttachment: None
+---
+apiVersion: k8s.ovn.org/v1alpha1
+kind: Uplink
+metadata:
+  name: red
+spec:
+  nodeConfigs:
+  - type: OVSBridge
+    nodeSelector: {matchLabels: {node-pool: control-plane-vmaas}}
+    hostInterfaceName: ens5f0v8
+    dpuVRFAttachment: None
+```
+
+#### External and peering port discovery
+
+The platform sets `Bridge.external_ids:ovn-k8s-uplink-mode=shared` on a non-default DPU bridge provisioned
+for multiple distinct Uplink objects. This selects per-Uplink external-port discovery for the entire bridge.
+Set it before attaching the first Uplink and keep it set while the bridge is provisioned for this purpose,
+even with zero or one active Uplink. For example, if blue is provisioned before red, blue already needs its
+own external-port binding. A missing binding leaves blue unresolved. The number of CUDNs using blue and
+their RouteAdvertisements settings have no bearing on this discovery choice.
+
+OVN-Kubernetes discovers the bridge from each host gateway VF and its representor as before. On a marked bridge,
+it resolves the following proposed external IDs **on OVS Port rows belonging to that bridge**:
+
+| OVS Port in the example | `ovn-k8s-uplink` | `ovn-k8s-uplink-role` | Purpose |
+|---|---|---|---|
+| `patch-blue-out` | `blue` | `external` | Blue's external path |
+| `patch-red-out` | `red` | `external` | Red's external path |
+| `peer-blue` | `blue` | `peering` | Required only if blue selects `InternalPort` |
+| `peer-red` | `red` | `peering` | Required only if red selects `InternalPort` |
+
+The Uplink value is its Kubernetes object name. The names in the first column are illustrative. The host
+representor and CUDN patch to `br-int` continue to use their existing discovery mechanisms. External discovery
+is independent of RA selection. Require one external port per Uplink, a usable local ofport, and distinct
+slots for external, host, OVN patch and optional peering ports. Resolve the peering port to a single OVS
+`Interface` of type `internal` and a Linux netdevice in the DPU routing namespace. The platform creates and
+addresses that interface. No code follows the external patch peer into a vendor service or matches its MAC.
+
+If discovery finds no required port, duplicate bindings, or an invalid role/type combination, report
+`Resolved=False` for the affected Uplink (missing external port: `BridgeUplinkNotFound`; ambiguous or malformed
+layout: `BridgeInvalid`). Include the bridge, Uplink and role in the message. A marked bridge never falls
+back to the bridge-wide uplink, a port on another bridge, or `LOCAL` for a missing internal port. Watch OVSDB
+membership, interface/ofport and external-ID changes so late provisioning and port recreation trigger discovery.
+Reject a bridge-wide `bridge-uplink` binding on a marked bridge.
+
+Before admitting the first shared attachment, ovnkube records that the bridge is in shared use on this node.
+That record must survive an ovnkube restart and loss of the bridge marker or port external IDs. Keep it until
+the last shared attachment has drained and its forwarding state has been removed. An unresolved Uplink
+still counts toward shared use while its attachment is assigned.
+
+If the platform removes or changes `ovn-k8s-uplink-mode=shared` during that interval, ovnkube reports
+`Resolved=False` with reason `BridgeInvalid` for each affected Uplink on the node. It withdraws forwarding
+for those attachments and retains the shared bridge's default drop. All discovery on that bridge, including
+for newly arriving Uplinks and after an agent restart, must skip dedicated-bridge discovery. This holds
+even with one Uplink left and one obvious egress port. Restoring the marker triggers per-Uplink binding
+validation and forwarding resumes for each valid attachment. To switch to dedicated discovery, drain all
+shared attachments, wait for cleanup to complete, then provision the bridge as dedicated.
+
+On an unmarked dedicated bridge, an explicit `InternalPort` uses the same peering-role lookup. Its external
+port still uses dedicated-bridge discovery. Require the shared marker before admitting distinct Uplinks that
+need separate external paths on one bridge.
+
+#### DPU VRF attachment
+
+| `dpuVRFAttachment` | DPU behavior for a CUDN selected by `targetVRF: auto` |
+|---|---|
+| `BridgeLocal` (default) | Attach the bridge's Linux `LOCAL` interface to the DPU-local CUDN VRF and use its ifindex for route import. |
+| `InternalPort` | Attach the internal peering interface discovered for this Uplink to that VRF. Use its Linux ifindex for route import and its OVS ofport to steer peering traffic to and from this Uplink's external port. |
+| `None` | Skip the DPU-local VRF attachment, generated DPU FRR advertisements and DPU BGP route import for this Uplink. Require no internal peering port. Host gateway and OVN forwarding still use the resolved external attachment. |
+
+With the default routing domain or no matching RA, no per-CUDN VRF attachment is made. `None` also excludes
+the Uplink from DPU-generated FRR configuration and import in the default routing domain. If an operator runs
+FRR on the host, its configuration, advertisements and readiness are operator-owned. Routes learned on the host
+are not copied to OVN. Pod egress still requires a usable discovered next hop or another supported OVN route.
+`UplinksReady` reports network programming, not establishment of an operator-managed BGP session.
+
+Evaluate ownership per Linux interface on each node. Two Uplinks requiring different VRFs cannot both attach
+`LOCAL`. With separate host gateway VFs, `InternalPort` gives each Uplink its own DPU VRF member, while `None`
+claims no DPU peering interface. On a marked bridge, at most one active Uplink may use `BridgeLocal`:
+a packet originating on `LOCAL` must identify a single external attachment even in the default VRF. Report
+`UplinkConfigurationConflict` for competing claims. A second tenant must never move the first tenant's interface.
+Use one resolved attachment for discovery, VRF ownership, FRR configuration and route import. For an active
+import, resolve the current ifindex in the DPU namespace and filter BGP next hops by both VRF table and output
+interface. An unresolved interface must never turn into an unfiltered import.
+
+#### Forwarding and lifecycle
+
+One OpenFlow manager owns the complete flow and group set for the bridge. Keep the external ofport, host
+representor, gateway MAC/IPs and optional peering ofport per Uplink; retain each CUDN's OVN patch and service
+state per network. For the blue Uplink:
+
+* Packets from blue's OVN patch use blue's gateway/service rules and external port. Host-originated traffic from
+  VF 7, including an operator-managed BGP session, can reach the same external port.
+* A first packet on `patch-blue-out` belongs to blue before any conntrack lookup. Blue's gateway and service
+  rules select VF 7 for a host endpoint or the blue OVN patch for a VM/service. In `InternalPort` mode,
+  traffic for the DPU peering endpoint uses blue's internal port. Red has independent paths in both directions.
+* Scope ARP, ND, multicast, unknown unicast, and service/group outputs to the attachment. Isolate conntrack
+  lookups for overlapping tenant tuples (for example, with distinct zones selected on ingress, before lookup).
+  A shared forwarding database keyed only by MAC, or a bridge-wide `NORMAL` fallback, cannot provide this isolation.
+
+Install a default drop before admitting the first shared attachment and retain it across restart and last-user
+cleanup. The platform must keep new or reassigned ports isolated until bindings and flows are reconciled.
+On deletion, port reuse, RA change or mode change, withdraw stale forwarding and owned routing state before
+reassigning an attachment. Release its flows, groups, conntrack state, bridge mappings and VRF membership only
+when unused. Preserve other Uplinks, the bridge, and platform-owned ports and addresses. Replacing a bridge's
+flows must include the surviving tenants even if one Uplink is unresolved.
 
 ### RouteAdvertisements interaction
 
@@ -650,12 +824,10 @@ OVN-Kubernetes derives whether an Uplink-backed CUDN needs VRF attachment from t
 CUDN and node:
 
 * `targetVRF: auto`: the CUDN resolves to its per-network VRF. OVN-Kubernetes attaches the selected host interface to that
-  VRF in Full/DPU-Host mode. In DPU mode, OVN-Kubernetes creates the DPU-local route-import VRF and attaches the resolved
-  bridge `LOCAL` interface to it.
-* `targetVRF: default`: the CUDN uses the default routing domain. OVN-Kubernetes leaves the selected host interface and
-  DPU bridge `LOCAL` interface in the default VRF.
-* No matching `RouteAdvertisements`: the CUDN uses the default routing domain for Uplink purposes. OVN-Kubernetes leaves
-  the selected host interface and DPU bridge `LOCAL` interface in the default VRF.
+  VRF in Full/DPU-Host mode. For `BridgeLocal` or `InternalPort`, ovnkube also creates the DPU-local VRF and
+  attaches the resolved peering interface. With `None`, ovnkube skips both DPU operations.
+* `targetVRF: default` or no matching `RouteAdvertisements`: the selected host interface uses the default routing
+  domain. This CUDN requests no per-CUDN VRF membership on the DPU. See [DPU VRF attachment](#dpu-vrf-attachment).
 
 This decision is level driven. Changes to `RouteAdvertisements`, selected FRR configuration, CUDN labels, node labels, or
 network activation can move an Uplink-backed CUDN between the default routing domain and per-CUDN VRF-Lite isolation.
@@ -688,35 +860,13 @@ spec:
           k8s.ovn.org/metadata.name: blue
 ```
 
-In DPU deployments, `targetVRF: auto` still resolves to the CUDN VRF name. Since the DPU does not naturally have the
-host-side CUDN VRF, ovnkube on the DPU creates a DPU-local route-import VRF with that name only for this per-CUDN
-VRF-Lite case. FRR peers in that VRF and installs learned routes into the VRF routing table; OVN-Kubernetes route import
-then reflects those routes into the CUDN gateway router. This DPU-local VRF is separate from the DPU-Host VRF and
-nftables state. For `targetVRF: default` or CUDNs without matching `RouteAdvertisements`, the DPU bridge `LOCAL` interface
-remains in the default VRF and no DPU-local CUDN route-import VRF is created for that CUDN.
-
-In DPU deployments, FRR peering and route import happen on the DPU. Host traffic to off-subnet destinations needs a
-suitable route in the host CUDN VRF, such as a preserved static or default route. A host BGP speaker can also learn
-routes from FRR on the DPU; configuring it is outside this proposal. Pod traffic follows the discovered default
-gateways and imported BGP routes in the OVN gateway router on the DPU.
-
-The DPU-local FRR peering IP is not stored in `UplinkState`. For `targetVRF: auto`, it is expected to be configured on the
-resolved OVS bridge's `LOCAL` interface as local DPU state. OVNKube on the DPU enslaves that `LOCAL` interface to the
-DPU-local route-import VRF and uses that interface for FRR peering. The advertised next-hop for pod routes remains the
-host shared gateway IP from `UplinkState.status.ipAddresses`.
-
-For DPU deployments, generated FRR configuration for the host node is applied to the corresponding DPU FRR instance. The
-RouteAdvertisements controller uses `UplinkState.status.ipAddresses` as the source for the host shared gateway next-hop
-when generating next-hop override configuration. If the matching `UplinkState` does not yet have host shared gateway IPs,
-RouteAdvertisements reconciliation waits and reports pending/not-ready status rather than generating incomplete FRR
-configuration.
-
-For Uplink-backed networks using route import, OVN-Kubernetes also scopes imported BGP routes to the selected uplink
-bridge. RouteImport resolves the Linux link index from the matching `UplinkState.status.ovsBridge.name` and imports only
-BGP routes whose kernel route output link matches that bridge. This prevents routes learned or leaked through the default
-bridge or another uplink from being installed into a CUDN gateway router that is attached only to the selected uplink
-bridge. If the matching `UplinkState` is missing, does not have `Resolved=True`, or has no resolved bridge, RouteImport
-treats the route set as pending for that network rather than importing routes from another interface.
+For DPU-managed peering, ovnkube creates the DPU-local route-import VRF when the CUDN needs VRF-Lite isolation.
+FRR peers in that VRF and installs routes in its table. Generated FRR configuration for the host node goes to
+the corresponding DPU FRR instance. The advertised next hop uses the host gateway IP from
+`UplinkState.status.ipAddresses`; generation waits for this address. The DPU peering IP is provisioned locally.
+RouteImport filters BGP next hops by the resolved routing interface. For existing dedicated bridges this is
+the bridge link index. Host off-subnet traffic needs a usable route in the host VRF; DPU-learned routes are
+not copied to it. See [DPU VRF attachment](#dpu-vrf-attachment) for interface selection and `None`.
 
 ## Implementation Details
 
@@ -819,15 +969,12 @@ DPU-side reconciler:
 2. Wait for the DPU-Host side to publish `status.macAddress`.
 3. Detect the DPU-side host gateway/PF representor by matching the host interface MAC to the existing representor peer
    relationship. The bridge is pre-provisioned, so the representor must already be attached to an OVS bridge on the DPU.
-4. Resolve the OVS bridge that contains the representor, validate the bridge layout, and publish `status.ovsBridge.name`
-   plus the `Resolved` condition in `UplinkState`. While host data is missing or incomplete, publish `Resolved=False`
-   with reason `WaitingForDPUHost`.
-5. Create or reconcile the DPU-local route-import VRF for the CUDN only when the CUDN resolves to per-CUDN VRF-Lite
-   isolation. This VRF uses the same name that `RouteAdvertisements targetVRF: auto` resolves to for the CUDN.
-6. For per-CUDN VRF-Lite isolation, use the resolved bridge's `LOCAL` interface as the DPU-local FRR peering interface
-   and enslave that `LOCAL` interface to the DPU-local route-import VRF. Any DPU-local FRR peering IP is expected to be
-   configured on that interface and is not published in `UplinkState`. For default routing-domain use, leave the `LOCAL`
-   interface in the default VRF.
+4. Resolve the OVS bridge that contains the representor and validate its layout. While required host data is
+   missing, publish `Resolved=False` with reason `WaitingForDPUHost`.
+5. Resolve the external port and any required DPU peering interface. Publish the bridge and resolved ports in
+   DPU-owned status. Set `Resolved=True` only after all required discovery succeeds.
+6. Reconcile DPU VRF membership, advertisements and route import according to
+   [DPU VRF attachment](#dpu-vrf-attachment). The DPU-Host continues to own the host-side VF and VRF membership.
 7. Detect any OVS VLAN tag on the DPU-side host gateway representor or bridge-local gateway interface and configure the
    OVN gateway router external port to use the same VLAN behavior.
 8. Reconcile the OVS bridge mapping, DPU-local route-import VRF state when applicable, gateway interface data, and
@@ -865,7 +1012,8 @@ representor from device details, and DPU mode uses existing switchdev/DPU repres
 
   This mapping is the join point between OVN's logical localnet port and the `Uplink` selected on that node. In DPU
   deployments, the same logical localnet network name is used, but the bridge mapping is reconciled by the DPU-side
-  component because OVS runs on the DPU.
+  component because OVS runs on the DPU. Blue and red have distinct localnet network names that both map to
+  `br-tenant`. The resulting OVN patch ports identify their CUDNs on ingress to the bridge.
 
 ### Shared gateway datapath updates
 
@@ -885,14 +1033,10 @@ Required updates:
   status; `BridgeConfiguration` remains the per-OVS-bridge object.
 * When a CUDN selects a `Uplink` on the node, create or reuse that bridge's `BridgeConfiguration` and add that CUDN's
   `BridgeUDNConfiguration` only to the resolved bridge.
-* After the active CUDN assignment set changes, use the bridge's aggregate readiness check across every assigned
-  `BridgeUDNConfiguration`. Keep `GatewayReady=False` until all corresponding patch ports are present and flow
-  reconciliation for the complete set succeeds.
-* A `BridgeConfiguration` may contain multiple concurrently active CUDN network configs only for supported
-  shared-routing-domain cases such as `targetVRF: default`. For per-CUDN VRF-Lite isolation or explicit non-default VRF
-  targets, reject another CUDN active on the same node from assigning the same resolved bridge with
-  `UplinkConfigurationConflict`. Dynamic CUDNs using the bridge on disjoint nodes do not coexist in one node's
-  `BridgeConfiguration` and are supported.
+* Reconcile readiness per Uplink/node from its active CUDNs and required ports. A failed bridge-wide transaction
+  affects every assignment it failed to install; an invalid port binding affects only the Uplink that needs it.
+* Distinct Uplinks on a marked bridge share the bridge writer and maintain independent gateway attachments.
+  Apply [bridge sharing](#bridge-sharing) checks to the resolved interfaces and routing domains.
 * Generate and apply ingress/egress flows for each active uplink bridge using the CUDN network configurations assigned to
   that bridge.
 * Preserve existing default bridge flow behavior for clusters not using `Uplink`.
@@ -909,8 +1053,8 @@ duplicating the same data in both a CRD status object and a node annotation, and
 behavior.
 
 In DPU deployments, `UplinkState.status.ipAddresses` is also the source for the host shared gateway IP used as the
-advertised BGP next-hop. The DPU-local FRR peering IP is expected on the resolved bridge's `LOCAL` interface and is not
-included in `UplinkState`.
+advertised BGP next-hop. The DPU-local FRR peering IP, when used, belongs to the interface selected by
+`dpuVRFAttachment` and is not included in `UplinkState`.
 
 Compatibility requirement:
 
@@ -960,13 +1104,9 @@ MEG remains supported only for CDN and remains outside CUDN scope.
 
 #### Ingress traffic into the selected uplink
 
-Service flows must be configured on the OVS bridge selected by the CUDN on that node. The flow programming is per-CUDN
-and per-bridge: a CUDN bound to one uplink bridge gets its service ingress and return-path flows on that bridge, while a
-different CUDN bound to a different uplink bridge gets its own flows on its resolved bridge. Traffic entering the
-resolved bridge uplink will function like shared gateway does today for services, with traffic forwarded to the patch
-port on the gateway router of the respective CUDN. When service traffic enters the selected OVS bridge from that
-bridge's uplink port and the service belongs to a CUDN mapped to that bridge, bridge OpenFlow steers the packet directly
-to the CUDN gateway router patch port.
+Program service ingress and return flows on the selected bridge. On a shared DPU bridge the external ingress
+port also identifies the Uplink. A service owned by blue selects blue's CUDN gateway router patch; red's service
+or host port cannot be an output even if its addresses match. See [forwarding and lifecycle](#forwarding-and-lifecycle).
 
 Traffic that enters the selected uplink destined for a non-CUDN service like the Kubernetes API is sent to the local host
 path and then handled through existing UDN service behavior.
@@ -1015,20 +1155,13 @@ path.
 
 ### Uplink
 
-* If the selected host interface is missing, or the resolved OVS bridge is missing or malformed on a node, the matching
-  `UplinkState` reports `Resolved=False`. Retries continue while unresolved: discovery reports the failure in the
-  `UplinkState` and returns an error, and its controller retries with rate-limited backoff and unbounded attempts,
-  re-polling admin-owned host and OVS state, which generates no Kubernetes watch events. Once a side reports success,
-  its published data is refreshed on the next Kubernetes-triggered reconcile, with one exception: while the discovered
-  `status.defaultGateways` is missing a default gateway for one of the host interface's address families, the
-  netlink-discovering side publishes success and schedules its own delayed rediscovery, so a default route added later
-  on the host is picked up without a Kubernetes event.
-* Per-node failures are reported on the matching `UplinkState`; `Uplink.status.conditions` reports aggregate health only.
-* If an admin deletes or changes the OVS bridge, OVN-Kubernetes does not recreate or repair the bridge. While discovery
-  is unresolved, it updates status and retries validation. A converged `Resolved=True` status is not re-validated until
-  the next Kubernetes event or ovnkube-node restart triggers a reconcile, except while `status.defaultGateways` is
-  missing a default gateway for one of the host interface's address families, when discovery keeps re-polling the host
-  routes on a fixed interval.
+* If required host or bridge data is missing or invalid, the node's `UplinkState` reports `Resolved=False`
+  and retries discovery with rate-limited backoff. `Uplink.status.conditions` reports aggregate health.
+  The platform owns the bridge and its ports.
+* After successful legacy dedicated-bridge discovery, Kubernetes events and node-agent restarts trigger
+  rediscovery. The host also polls when it lacks a default gateway for a configured address family. For shared
+  bridges and explicitly selected internal ports, OVSDB bridge marker, port, binding, and interface changes trigger rediscovery
+  even after success. Invalidate stale attachments and withdraw their flows before a reused port can forward.
 * If an admin requests deletion of a `Uplink` while one or more CUDNs reference it, OVN-Kubernetes keeps the `Uplink`
   finalizer and deletion remains pending. This prevents accidental disruption of active CUDNs. Since `spec.uplinks` is
   immutable in this OKEP, clearing the reference requires deleting or recreating the CUDN without that `Uplink`. Once no
@@ -1039,7 +1172,7 @@ path.
 * In DPU-Host mode, cleanup removes OVN-Kubernetes-owned CUDN VRF membership from the selected host interface for the
   uplink when such membership was created. DPU-side cleanup is handled separately by the DPU-side reconciler.
 * In DPU mode, cleanup removes OVN-Kubernetes-owned state only: generated FRR configuration for the per-CUDN VRF when
-  applicable, RouteImport-owned static routes from the CUDN gateway router, the resolved bridge `LOCAL` interface's
+  applicable, RouteImport-owned static routes from the CUDN gateway router, the selected DPU peering interface's
   membership in the DPU-local route-import VRF when such membership was created, the DPU-local route-import VRF itself
   when no longer needed, CUDN bridge mappings, and CUDN OpenFlow. OVN-Kubernetes does not delete the OVS bridge, remove
   bridge ports, or remove admin-owned DPU-local peering IP/VLAN state.
@@ -1053,6 +1186,26 @@ path.
 * If a `Uplink` becomes valid later for a node, OVNKube-Controller and OVNKube-Node UDN reconciliation should succeed.
 
 ## Testing Details
+
+Draft extension acceptance cases:
+
+* Start with dedicated unmarked bridges and omitted `dpuVRFAttachment`. Verify existing discovery with and
+  without `bridge-uplink`, `LOCAL` peering, service access, and disjoint-node reuse of a named Uplink.
+  On one node, verify that two CUDNs in the default VRF can use the same Uplink without a bridge marker
+  or per-Uplink external-port binding.
+* On one marked DPU bridge exercise two Uplinks with `None` and then `InternalPort`. Check first-packet
+  ingress, egress, host VF traffic, service replies, ARP/ND, and identical tuples in isolated tenant VRFs.
+  Verify FRR/interface and route-import ownership separately from packet forwarding.
+* Remove or duplicate blue's external binding, move its peering port off-bridge, recreate it with a new ifindex,
+  and restart ovnkube. Blue must recover only with valid bindings; red must keep forwarding. Transition blue to
+  `None` and delete it: verify its owned FRR and imported routes are withdrawn and red's state is preserved.
+* Remove the bridge marker with blue and red active. Verify both report `BridgeInvalid` and tenant traffic drops.
+  Drain red, remove blue's external-port binding, and restart ovnkube with a single plausible egress port.
+  Verify blue stays unresolved and dedicated discovery never runs. Restore the marker alone and verify blue
+  still waits for its binding. Restore the binding and verify blue forwards again. After draining blue and
+  completing cleanup, reprovision the bridge as dedicated and verify legacy discovery works.
+
+Existing dedicated-bridge coverage:
 
 * Unit tests:
   * `Uplink` API validation for required node configs, supported types, host interface names, and selector shape.
@@ -1145,12 +1298,10 @@ path.
   * Mitigation: report a clear per-node condition. The DPU-Host interface must have a discoverable peer representor that
     is attached to a pre-provisioned OVS bridge on the DPU.
 * DPU route import cannot map BGP routes to the CUDN for `targetVRF: auto`.
-  * Mitigation: create a DPU-local route-import VRF using the CUDN VRF name and have RouteAdvertisements target that VRF
-    for shared gateway VRF-Lite mode. For default routing-domain use, do not create a CUDN route-import VRF on the DPU.
-* Multiple CUDNs active on the same node select the same uplink bridge for unsupported routing-domain combinations.
-  * Mitigation: allow sharing only for supported shared-routing-domain cases such as `targetVRF: default`; reject or
-    report not-ready mappings that would place distinct non-default CUDN VRFs on the same effective bridge. Dynamic CUDNs
-    with disjoint active node sets remain supported.
+  * For DPU-managed peering, use the CUDN VRF name and resolved Linux interface for route import. Disable
+    DPU import for `None`. A CUDN in the default routing domain needs no per-CUDN VRF on the DPU.
+* A shared bridge combines several tenants in one OpenFlow table. Validate port identity before programming;
+  cover overlapping addresses, port reuse and partial bindings in the shared-bridge acceptance cases.
 
 Known limitations:
 
@@ -1164,16 +1315,22 @@ Known limitations:
 * Local gateway mode cannot use `spec.uplinks` in this OKEP.
 * EVPN transport cannot use `spec.uplinks` in this OKEP.
 * Localnet topology cannot use `spec.uplinks` in this OKEP.
-* Concurrent same-node Uplink sharing for distinct per-CUDN VRFs is not supported. Dynamic CUDNs with disjoint active node
-  sets may share an `Uplink`; multiple CUDNs active on the same node may share an effective OVS bridge only when using a
-  supported shared routing domain such as the default VRF. Overlapping subnets remain user misconfiguration.
+* Concurrent same-node use of **one Uplink** for distinct CUDN VRFs remains unsupported. Distinct Uplinks
+  sharing one non-default DPU bridge must meet the per-port and routing-domain requirements above.
 
 ## OVN-Kubernetes Version Skew
 
-Planned introduction: 1.4.
+Original Uplink feature: 1.4. The shared DPU bridge extension is proposed for a subsequent release.
+Upgrade the CRDs and all participating discovery, gateway, route-import and RA controllers before enabling
+new attachment modes or marking a bridge shared. Older agents can ignore port bindings or program bridge-wide
+flows. Drain and revert shared attachments before rolling those agents back.
 
 ## Backwards Compatibility
 
+* With an unmarked dedicated bridge and the field omitted, preserve existing external port discovery and
+  programming, including their current handling of `Bridge.external_ids:bridge-uplink` and interface inference.
+  This path needs no new port metadata. DPU VRF attachment defaults to `BridgeLocal`. Only an explicit
+  `InternalPort` requires a peering-port binding.
 * Clusters not using `Uplink` have no behavior change.
 * Existing default bridge and `EgressGWInterface` behavior remains supported.
 * New CUDN fields are additive and optional.
