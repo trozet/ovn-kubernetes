@@ -70,3 +70,52 @@ func TestCreateOrUpdateStaticMacBinding(t *testing.T) {
 		&nbdb.StaticMACBinding{LogicalPort: gwPort, IP: masqIP, MAC: "0a:00:00:00:00:02", OverrideDynamicMAC: true},
 	))
 }
+
+func TestStaticMACBindingLookup(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	config.Gateway.DisableUDNARPNDPFlood = true
+	t.Cleanup(func() { config.Gateway.DisableUDNARPNDPFlood = false })
+
+	port := types.GWRouterToExtSwitchPrefix + "GR_udnA_node1"
+	node1 := &nbdb.StaticMACBinding{LogicalPort: port, IP: "10.0.0.1", MAC: "0a:00:00:00:00:01"}
+	node2 := &nbdb.StaticMACBinding{LogicalPort: port, IP: "10.0.0.2", MAC: "0a:00:00:00:00:02"}
+	masqIP := config.Gateway.MasqueradeIPs.V4HostMasqueradeIP.String()
+
+	t.Run("create and update alongside node IP bindings", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		client, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{
+			NBData: []libovsdbtest.TestData{node1, node2},
+		}, nil)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		t.Cleanup(cleanup.Cleanup)
+
+		binding := &nbdb.StaticMACBinding{LogicalPort: port, IP: masqIP, MAC: "0a:00:00:00:00:03", OverrideDynamicMAC: true}
+		g.Expect(CreateOrUpdateStaticMacBinding(client, binding)).To(gomega.Succeed())
+		g.Eventually(client).Should(libovsdbtest.HaveDataIgnoringUUIDs(node1, node2, binding))
+
+		updated := &nbdb.StaticMACBinding{LogicalPort: port, IP: masqIP, MAC: "0a:00:00:00:00:04", OverrideDynamicMAC: true}
+		g.Expect(CreateOrUpdateStaticMacBinding(client, updated)).To(gomega.Succeed())
+		g.Expect(binding.UUID).NotTo(gomega.BeEmpty())
+		g.Expect(updated.UUID).To(gomega.Equal(binding.UUID))
+		g.Eventually(client).Should(libovsdbtest.HaveDataIgnoringUUIDs(node1, node2, updated))
+	})
+
+	t.Run("deleting a missing IP preserves the other binding", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		other := &nbdb.StaticMACBinding{LogicalPort: "other-port", IP: masqIP, MAC: "0a:00:00:00:00:03"}
+		client, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{
+			NBData: []libovsdbtest.TestData{node1, other},
+		}, nil)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		t.Cleanup(cleanup.Cleanup)
+
+		// Delete an existing binding in the same transaction so the assertion
+		// observes the cache after the delete has been applied.
+		g.Expect(DeleteStaticMacBindings(client,
+			&nbdb.StaticMACBinding{LogicalPort: port, IP: masqIP},
+			&nbdb.StaticMACBinding{LogicalPort: other.LogicalPort, IP: masqIP},
+		)).To(gomega.Succeed())
+		g.Eventually(client).Should(libovsdbtest.HaveDataIgnoringUUIDs(node1))
+	})
+}
